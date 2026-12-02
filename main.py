@@ -668,4 +668,178 @@ async def reanudar(ctx):
 
     guild = bot.get_guild(datos["guild_id"]) or ctx.guild
     if not guild:
-        return await ctx.send("No encuentro ese 
+        return await ctx.send("No encuentro ese servidor.")
+
+datos["reanudaciones"] = datos.get("reanudaciones", 0) + 1
+    ESTADO = datos
+    await guardar()
+
+    autor = bot.get_user(datos["autor_id"]) or ctx.author
+    canal = guild.get_channel(datos.get("canal_id", 0)) or ctx.channel
+
+    NUKE_EN_CURSO = True
+    TAREA_NUKE = asyncio.create_task(supervisar(guild, autor, canal))
+    await ctx.send(f"Reanudando desde la fase `{datos['fase']}` (intento {datos['reanudaciones']}).")
+
+
+@bot.command(name="cancelar")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def cancelar(ctx):
+    if not ESTADO and not NUKE_EN_CURSO:
+        return await ctx.send("No hay nada que cancelar.")
+    if ESTADO:
+        ESTADO["cancelado"] = True
+        await guardar()
+    if TAREA_NUKE:
+        TAREA_NUKE.cancel()
+    await ctx.send("Cancelado y guardado.")
+
+
+@bot.command(name="estado")
+@commands.guild_only()
+async def estado(ctx):
+    if not ESTADO:
+        return await ctx.send("Sin nuke guardado.")
+    hechos = len(ESTADO.get("creados", []))
+    await ctx.send(
+        f"fase `{ESTADO['fase']}` · canales `{hechos}/{CANTIDAD_CANALES}` · "
+        f"ritmo `{RITMO_CREAR.por_segundo:.1f}/s` · en curso `{NUKE_EN_CURSO}` · "
+        f"reanudaciones `{ESTADO.get('reanudaciones', 0)}`"
+    )
+
+
+@bot.command(name="resetnuke")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def resetnuke(ctx):
+    global NUKE_EN_CURSO, TAREA_NUKE
+    if TAREA_NUKE:
+        TAREA_NUKE.cancel()
+    NUKE_EN_CURSO = False
+    TAREA_NUKE = None
+    for r in RITMOS:
+        r.por_segundo = r.maximo
+    await ctx.send("Candado y ritmos restablecidos.")
+
+
+@bot.command(name="borrarestado")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def borrarestado(ctx):
+    await borrar_estado()
+    await ctx.send("Estado guardado eliminado.")
+
+
+@nuke.error
+async def nuke_error(ctx, error):
+    if isinstance(error, commands.MissingPermissions):
+        await ctx.send("Necesitas **Administrador**.")
+    elif isinstance(error, commands.BotMissingPermissions):
+        await ctx.send("Me falta **Administrador**.")
+    elif isinstance(error, commands.NoPrivateMessage):
+        await ctx.send("Solo en servidores.")
+    else:
+        await ctx.send(f"Error: `{error}`")
+
+
+# ---------------------------------------------------------------- eventos
+
+@bot.event
+async def on_ready():
+    log.info("Conectado como %s (%s)", bot.user, bot.user.id)
+    datos = cargar_estado()
+    if datos:
+        log.warning("hay un nuke guardado en fase %s", datos.get("fase"))
+        try:
+            autor = bot.get_user(datos["autor_id"])
+            if autor:
+                await autor.send(
+                    f"Quedó un nuke a medias en la fase `{datos['fase']}`. "
+                    "Usa `!reanudar` o `!cancelar`."
+                )
+        except discord.HTTPException:
+            pass
+
+
+@bot.event
+async def on_disconnect():
+    log.warning("desconectado")
+
+
+@bot.event
+async def on_resumed():
+    log.info("sesión reanudada")
+
+
+@bot.event
+async def on_error(event, *args, **kwargs):
+    log.exception("error en evento %s", event)
+
+
+# ---------------------------------------------------------------- web
+
+async def health(request):
+    if NUKE_EN_CURSO:
+        return web.Response(text=f"nuke:{ESTADO['fase'] if ESTADO else '?'}")
+    return web.Response(text="ok")
+
+
+async def arrancar_web():
+    app = web.Application()
+    app.router.add_get("/", health)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    puerto = int(os.getenv("PORT", "8080"))
+    await web.TCPSite(runner, "0.0.0.0", puerto).start()
+    log.info("health en :%s", puerto)
+
+
+# ---------------------------------------------------------------- main
+
+async def apagar():
+    log.info("apagando, guardando estado")
+    if ESTADO:
+        await guardar()
+    if TAREA_NUKE:
+        TAREA_NUKE.cancel()
+        try:
+            await TAREA_NUKE
+        except (asyncio.CancelledError, Exception):
+            pass
+
+
+async def main():
+    if not TOKEN:
+        raise SystemExit("Falta NUKE_TOKEN (o DISCORD_TOKEN)")
+
+    loop = asyncio.get_running_loop()
+    parar = asyncio.Event()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, parar.set)
+        except NotImplementedError:
+            pass
+
+    async with bot:
+        await arrancar_web()
+        tarea_bot = asyncio.create_task(bot.start(TOKEN))
+        espera_parada = asyncio.create_task(parar.wait())
+        listo, _ = await asyncio.wait(
+            {tarea_bot, espera_parada}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if espera_parada in listo:
+            await apagar()
+            await bot.close()
+            tarea_bot.cancel()
+            try:
+                await tarea_bot
+            except (asyncio.CancelledError, Exception):
+                pass
+        else:
+            espera_parada.cancel()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
